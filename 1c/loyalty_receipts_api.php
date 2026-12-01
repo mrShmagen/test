@@ -37,14 +37,17 @@ try {
     $d=json_decode($raw,true);
     if (!is_array($d)||($d['action']??'')!=='upsert_receipt') throw new InvalidArgumentException('action');
     $date=receiptText($d,'receipt_date',19,true);
-    // Accept localized dates already present in the 1C outbox.
-    if (preg_match('/\A\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}\z/',$date)) {
-        $local=DateTimeImmutable::createFromFormat('!d.m.Y H:i:s',$date);
-        if (!$local || $local->format('d.m.Y H:i:s')!==$date) throw new InvalidArgumentException('receipt_date');
-        $date=$local->format('Y-m-d H:i:s');
+    // Normalize both ISO and localized 1C dates, including single-digit hours.
+    if (preg_match('/\A(\d{1,2})\.(\d{1,2})\.(\d{4}) (\d{1,2}):(\d{1,2}):(\d{1,2})\z/',$date,$m)) {
+        [$day,$month,$year,$hour,$minute,$second]=array_map('intval',array_slice($m,1));
+    } elseif (preg_match('/\A(\d{4})-(\d{1,2})-(\d{1,2}) (\d{1,2}):(\d{1,2}):(\d{1,2})\z/',$date,$m)) {
+        [$year,$month,$day,$hour,$minute,$second]=array_map('intval',array_slice($m,1));
+    } else {
+        throw new InvalidArgumentException('receipt_date');
     }
-    $parsed=DateTimeImmutable::createFromFormat('!Y-m-d H:i:s',$date);
-    if (!$parsed||$parsed->format('Y-m-d H:i:s')!==$date||substr($date,0,4)<'1000') throw new InvalidArgumentException('receipt_date');
+    if ($year<1000 || !checkdate($month,$day,$year) || $hour>23 || $minute>59 || $second>59)
+        throw new InvalidArgumentException('receipt_date');
+    $date=sprintf('%04d-%02d-%02d %02d:%02d:%02d',$year,$month,$day,$hour,$minute,$second);
     $fields=['receipt_guid','receipt_number','receipt_date','card_guid','card_number','owner_guid','owner_name','store_guid','store_name','bonus_accrued','bonus_spent','total_amount','tobacco_amount','is_return','is_cancelled'];
     $row=[receiptGuid($d,'receipt_guid',true),receiptText($d,'receipt_number',50),$date,receiptGuid($d,'card_guid',true),receiptText($d,'card_number',100),receiptGuid($d,'owner_guid'),receiptText($d,'owner_name',255),receiptGuid($d,'store_guid',true),receiptText($d,'store_name',150,true),receiptMoney($d,'bonus_accrued'),receiptMoney($d,'bonus_spent'),receiptMoney($d,'total_amount'),receiptMoney($d,'tobacco_amount'),receiptFlag($d,'is_return'),receiptFlag($d,'is_cancelled')];
     $pdo=new PDO('mysql:host='.$cfg['host'].';dbname='.$cfg['database'].';charset=utf8mb4',$cfg['username'],$cfg['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
