@@ -51,6 +51,24 @@ try {
     $fields=['receipt_guid','receipt_number','receipt_date','card_guid','card_number','owner_guid','owner_name','store_guid','store_name','bonus_accrued','bonus_spent','total_amount','tobacco_amount','is_return','is_cancelled'];
     $row=[receiptGuid($d,'receipt_guid',true),receiptText($d,'receipt_number',50),$date,receiptGuid($d,'card_guid',true),receiptText($d,'card_number',100),receiptGuid($d,'owner_guid'),receiptText($d,'owner_name',255),receiptGuid($d,'store_guid',true),receiptText($d,'store_name',150,true),receiptMoney($d,'bonus_accrued'),receiptMoney($d,'bonus_spent'),receiptMoney($d,'total_amount'),receiptMoney($d,'tobacco_amount'),receiptFlag($d,'is_return'),receiptFlag($d,'is_cancelled')];
     $pdo=new PDO('mysql:host='.$cfg['host'].';dbname='.$cfg['database'].';charset=utf8mb4',$cfg['username'],$cfg['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
+    // Optional authenticated item payload. Older senders remain compatible.
+    if (array_key_exists('items',$d)) {
+        if (!is_array($d['items'])||count($d['items'])>1000) throw new InvalidArgumentException('items');
+        $items=[];
+        foreach($d['items'] as $item) {
+            if (!is_array($item)) throw new InvalidArgumentException('items');
+            $code=trim(receiptText($item,'code',100,true));
+            if ($code==='') throw new InvalidArgumentException('items.code');
+            $qty=$item['quantity']??null;
+            if (!is_numeric($qty)||!is_finite((float)$qty)||abs((float)$qty)>1000000) throw new InvalidArgumentException('items.quantity');
+            if ((float)$qty>0) $items[]=['code'=>$code,'quantity'=>(float)$qty];
+        }
+        // Do not break existing receipt export before the separate SQL migration.
+        if ($pdo->query("SHOW COLUMNS FROM loyalty_receipts LIKE 'lottery_items_json'")->fetch()) {
+            $fields[]='lottery_items_json';
+            $row[]=json_encode($items,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
+        }
+    }
     $updates=[];foreach(array_slice($fields,1) as $f) $updates[]=$f.'=VALUES('.$f.')';
     $q=$pdo->prepare('INSERT INTO loyalty_receipts ('.implode(',',$fields).') VALUES ('.implode(',',array_fill(0,count($fields),'?')).') ON DUPLICATE KEY UPDATE '.implode(',',$updates));
     $q->execute($row);
