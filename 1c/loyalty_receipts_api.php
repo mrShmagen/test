@@ -37,6 +37,12 @@ try {
     $d=json_decode($raw,true);
     if (!is_array($d)||($d['action']??'')!=='upsert_receipt') throw new InvalidArgumentException('action');
     $date=receiptText($d,'receipt_date',19,true);
+    // Accept localized dates already present in the 1C outbox.
+    if (preg_match('/\A\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}\z/',$date)) {
+        $local=DateTimeImmutable::createFromFormat('!d.m.Y H:i:s',$date);
+        if (!$local || $local->format('d.m.Y H:i:s')!==$date) throw new InvalidArgumentException('receipt_date');
+        $date=$local->format('Y-m-d H:i:s');
+    }
     $parsed=DateTimeImmutable::createFromFormat('!Y-m-d H:i:s',$date);
     if (!$parsed||$parsed->format('Y-m-d H:i:s')!==$date||substr($date,0,4)<'1000') throw new InvalidArgumentException('receipt_date');
     $fields=['receipt_guid','receipt_number','receipt_date','card_guid','card_number','owner_guid','owner_name','store_guid','store_name','bonus_accrued','bonus_spent','total_amount','tobacco_amount','is_return','is_cancelled'];
