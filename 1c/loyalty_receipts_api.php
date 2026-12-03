@@ -51,6 +51,17 @@ try {
     $fields=['receipt_guid','receipt_number','receipt_date','card_guid','card_number','owner_guid','owner_name','store_guid','store_name','bonus_accrued','bonus_spent','total_amount','tobacco_amount','is_return','is_cancelled'];
     $row=[receiptGuid($d,'receipt_guid',true),receiptText($d,'receipt_number',50),$date,receiptGuid($d,'card_guid',true),receiptText($d,'card_number',100),receiptGuid($d,'owner_guid'),receiptText($d,'owner_name',255),receiptGuid($d,'store_guid',true),receiptText($d,'store_name',150,true),receiptMoney($d,'bonus_accrued'),receiptMoney($d,'bonus_spent'),receiptMoney($d,'total_amount'),receiptMoney($d,'tobacco_amount'),receiptFlag($d,'is_return'),receiptFlag($d,'is_cancelled')];
     $pdo=new PDO('mysql:host='.$cfg['host'].';dbname='.$cfg['database'].';charset=utf8mb4',$cfg['username'],$cfg['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
+    // Versioned snapshots: an older retry must never resurrect a cancelled receipt.
+    $revision=$d['receipt_revision']??0;
+    if (!is_int($revision)||$revision<0||$revision>9007199254740991) throw new InvalidArgumentException('receipt_revision');
+    $original=receiptGuid($d,'original_receipt_guid');
+    if ($original!==null&&($row[13]!==1||$original===$row[0])) throw new InvalidArgumentException('original_receipt_guid');
+    // Keep old senders working until the migration is installed.
+    $versioned=(bool)$pdo->query("SHOW COLUMNS FROM loyalty_receipts LIKE 'receipt_revision'")->fetch();
+    if (!$versioned&&($revision>0||$original!==null)) receiptReply(503,['ok'=>false,'error'=>'migration_required']);
+    if ($versioned) {
+        $fields[]='original_receipt_guid'; $row[]=$original;
+    }
     // Optional authenticated item payload. Older senders remain compatible.
     if (array_key_exists('items',$d)) {
         if (!is_array($d['items'])||count($d['items'])>1000) throw new InvalidArgumentException('items');
@@ -69,9 +80,20 @@ try {
             $row[]=json_encode($items,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
         }
     }
-    $updates=[];foreach(array_slice($fields,1) as $f) $updates[]=$f.'=VALUES('.$f.')';
+    if ($versioned) { $fields[]='receipt_revision'; $row[]=$revision; }
+    $updates=[];
+    foreach(array_slice($fields,1) as $f) {
+        // MySQL evaluates assignments left-to-right: receipt_revision MUST be last.
+        $updates[]=$f.'='.($versioned?'IF(VALUES(receipt_revision)>receipt_revision OR (VALUES(receipt_revision)=0 AND receipt_revision=0),VALUES('.$f.'),'.$f.')':'VALUES('.$f.')');
+    }
     $q=$pdo->prepare('INSERT INTO loyalty_receipts ('.implode(',',$fields).') VALUES ('.implode(',',array_fill(0,count($fields),'?')).') ON DUPLICATE KEY UPDATE '.implode(',',$updates));
+    $pdo->beginTransaction();
     $q->execute($row);
+    if ($versioned&&$revision>0) {
+        $audit=$pdo->prepare('INSERT INTO loyalty_receipt_history (receipt_guid,receipt_revision,payload_json) VALUES (?,?,?) ON DUPLICATE KEY UPDATE receipt_guid=receipt_guid');
+        $audit->execute([$row[0],$revision,json_encode($d,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR)]);
+    }
+    $pdo->commit();
     receiptReply(200,['ok'=>true,'receipt_guid'=>$row[0]]);
 } catch(InvalidArgumentException $e) {
     receiptReply(400,['ok'=>false,'error'=>'invalid_field','field'=>$e->getMessage()]);
