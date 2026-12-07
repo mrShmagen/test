@@ -16,39 +16,91 @@ function success(string $state): void {
     reply(200, ['ok'=>true,'status'=>$state]);
 }
 
-// Metadata is optional for compatibility with existing RMK clients.
-// Never accept user_id or redemption state from a catalog creation request.
+// Old fixed-date metadata retains its original six-field shape and batch hash.
+// New codes add [site_managed, product_group_guid, include_subgroups].
+function promoFlag($v): int {
+    if (!in_array($v,[true,false,0,1],true)) fail(400,'metadata','Некорректный логический параметр');
+    return $v?1:0;
+}
+function promoDate($date): string {
+    if (!is_string($date) || !preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/',$date))
+        fail(400,'date','Некорректная дата');
+    [$y,$mo,$day]=array_map('intval',explode('-',$date));
+    if ($y<1000 || !checkdate($mo,$day,$y)) fail(400,'date','Некорректная дата');
+    return $date;
+}
 function promoMetadata(array $d): ?array {
     if (!array_key_exists('metadata',$d)) return null;
     $m=$d['metadata'];
     if (!is_array($m)) fail(400,'metadata','Некорректные параметры промокода');
-    $from=$m['valid_from'] ?? '';
-    $until=$m['valid_until'] ?? '';
-    foreach ([$from,$until] as $date) {
-        if (!is_string($date) || !preg_match('/\A[0-9]{4}-[0-9]{2}-[0-9]{2}\z/',$date))
-            fail(400,'date','Некорректная дата');
-        [$y,$mo,$day]=array_map('intval',explode('-',$date));
-        if ($y<1000 || !checkdate($mo,$day,$y)) fail(400,'date','Некорректная дата');
+    $managed=promoFlag($m['site_managed']??false);
+    $from=$m['valid_from']??null;
+    $until=$m['valid_until']??null;
+    if ($managed) {
+        // Creation never assigns dates. The website is authoritative for dates
+        // after allocation. A cashier may send null or its cached dates.
+        if (($d['action']??'')!=='reserve' && ($from!==null || $until!==null))
+            fail(400,'date','Для промокода сайта даты при создании не задаются');
+        if (($from===null)!==($until===null)) fail(400,'date','Укажите обе даты или ни одной');
+        if ($from!==null && promoDate($until)<promoDate($from)) fail(400,'date','Некорректный период действия');
+        $from=$until=null;
+    } else {
+        $from=promoDate($from);$until=promoDate($until);
+        if ($until<$from) fail(400,'date','Некорректный период действия');
     }
-    if ($until<$from) fail(400,'date','Некорректный период действия');
-    $type=$m['promo_type'] ?? '';
-    if ($type==='gift') {
-        $sku=$m['product_sku'] ?? '';
-        $qty=$m['gift_quantity'] ?? null;
-        if (!is_string($sku) || trim($sku)==='' || !preg_match('/\A[^\p{C}]{1,50}\z/u',$sku)
-            || !is_numeric($qty) || !is_finite((float)$qty) || (float)$qty<=0 || (float)$qty>9999999.999
+    $type=$m['promo_type']??'';
+    $guid=null;$subgroups=0;$sku=null;$qty=null;$pct=null;
+    if (in_array($type,['gift','gift_group'],true)) {
+        $qty=$m['gift_quantity']??null;
+        if (!is_numeric($qty) || !is_finite((float)$qty) || (float)$qty<=0 || (float)$qty>9999999.999
             || abs((float)$qty-round((float)$qty,3))>0.0000001)
-            fail(400,'gift','Некорректные параметры подарка');
-        return [$from,$until,$type,null,$sku,number_format((float)$qty,3,'.','')];
-    }
-    if ($type==='discount') {
-        $pct=$m['discount_percent'] ?? null;
+            fail(400,'gift','Некорректное количество подарка');
+        $qty=number_format((float)$qty,3,'.','');
+        if ($type==='gift') {
+            $sku=$m['product_sku']??'';
+            if (!is_string($sku) || trim($sku)==='' || !preg_match('/\A[^\p{C}]{1,50}\z/u',$sku))
+                fail(400,'gift','Некорректный код товара');
+        } else {
+            $guid=$m['product_group_guid']??'';
+            if (!is_string($guid) || !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i',$guid)
+                || $guid==='00000000-0000-0000-0000-000000000000')
+                fail(400,'gift_group','Некорректный GUID группы номенклатуры');
+            $guid=strtolower($guid);
+            $subgroups=promoFlag($m['include_subgroups']??true);
+        }
+    } elseif ($type==='discount') {
+        $pct=$m['discount_percent']??null;
         if (!is_numeric($pct) || !is_finite((float)$pct) || (float)$pct<=0 || (float)$pct>100
             || abs((float)$pct-round((float)$pct,2))>0.0000001)
             fail(400,'discount','Некорректный процент скидки');
-        return [$from,$until,$type,number_format((float)$pct,2,'.',''),null,null];
+        $pct=number_format((float)$pct,2,'.','');
+    } else fail(400,'type','Некорректный тип промокода');
+    $base=[$from,$until,$type,$pct,$sku,$qty];
+    return ($managed || $type==='gift_group')?array_merge($base,[$managed,$guid,$subgroups]):$base;
+}
+function promoStoredMetadata(array $row): array {
+    $managed=(int)($row['site_managed']??0);
+    $base=[$managed?null:$row['valid_from'],$managed?null:$row['valid_until'],$row['promo_type'],$row['discount_percent'],$row['product_sku'],$row['gift_quantity']];
+    if ($managed || $row['promo_type']==='gift_group') {
+        return array_merge($base,[$managed,$row['product_group_guid'],(int)$row['include_subgroups']]);
     }
-    fail(400,'type','Некорректный тип промокода');
+    return $base;
+}
+function promoResponseMetadata(array $row): array {
+    return [
+        'site_managed'=>(bool)$row['site_managed'],
+        'assigned'=>!(int)$row['site_managed'] || ((int)$row['user_id']>0 && $row['valid_from']!==null && $row['valid_until']!==null),
+        'valid_from'=>$row['valid_from'],'valid_until'=>$row['valid_until'],
+        'promo_type'=>$row['promo_type'],'discount_percent'=>$row['discount_percent'],
+        'product_sku'=>$row['product_sku'],'gift_quantity'=>$row['gift_quantity'],
+        'product_group_guid'=>$row['product_group_guid'],'include_subgroups'=>(bool)$row['include_subgroups']
+    ];
+}
+function promoInsertSql(?array $metadata,bool $single): string {
+    if ($metadata===null) $sql='INSERT INTO promo_codes(code) VALUES (?)';
+    elseif (count($metadata)===6) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity) VALUES (?,?,?,?,?,?,?)';
+    else $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups) VALUES (?,?,?,?,?,?,?,?,?,?)';
+    return $sql.($single?' ON DUPLICATE KEY UPDATE code=code':'');
 }
 
 try {
@@ -75,6 +127,11 @@ try {
     $pdo = new PDO('mysql:host='.$cfg['host'].';dbname='.$cfg['database'].';charset=utf8mb4',
         $cfg['username'],$cfg['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
     $metadata=in_array($action,['create','create_batch','reserve'],true) ? promoMetadata($d) : null;
+    // Deploy safely before the additive SQL migration: legacy clients still work.
+    $columns=$pdo->query('SHOW COLUMNS FROM promo_codes')->fetchAll(PDO::FETCH_COLUMN);
+    $extended=!array_diff(['site_managed','product_group_guid','include_subgroups','user_id'],$columns);
+    if ($metadata!==null && count($metadata)>6 && !$extended)
+        fail(503,'migration_required','Выполните SQL обновления промокодов');
     if ($action==='create_batch') {
         $id=$d['batch_id'] ?? '';
         $codes=$d['codes'] ?? null;
@@ -106,7 +163,7 @@ try {
             fail(409,'batch_mismatch','Идентификатор партии уже использован для другого набора кодов');
         }
         if ($new) {
-            $insert=$pdo->prepare($metadata===null ? 'INSERT INTO promo_codes(code) VALUES (?)' : 'INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity) VALUES (?,?,?,?,?,?,?)');
+            $insert=$pdo->prepare(promoInsertSql($metadata,false));
             foreach ($codes as $c) {
                 try { $insert->execute($metadata===null ? [$c] : array_merge([$c],$metadata)); }
                 catch (PDOException $e) {
@@ -123,33 +180,44 @@ try {
     }
     if ($action==='create') {
         // Idempotent registration; never reset a reserved or used promo.
-        $q=$pdo->prepare($metadata===null
-            ? 'INSERT INTO promo_codes(code) VALUES (?) ON DUPLICATE KEY UPDATE code=code'
-            : 'INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity) VALUES (?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE code=code');
+        $q=$pdo->prepare(promoInsertSql($metadata,true));
         $q->execute($metadata===null ? [$code] : array_merge([$code],$metadata));
     }
     $pdo->beginTransaction();
-    $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity FROM promo_codes WHERE code=? FOR UPDATE');
+    $extra=$extended?',site_managed,product_group_guid,include_subgroups,user_id':'';
+    $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity'.$extra.' FROM promo_codes WHERE code=? FOR UPDATE');
     $q->execute([$code]);
     $row=$q->fetch(PDO::FETCH_ASSOC);
     if (!$row) { $pdo->rollBack(); fail(404,'not_found','Промокод не зарегистрирован на сервере'); }
     $state=$row['status'];
     $owner=$row['reservation_id'];
+    $isExtended=$extended&&((int)$row['site_managed']===1||$row['promo_type']==='gift_group');
+    if ($action==='create' && ($isExtended||($metadata!==null&&count($metadata)>6)) && promoStoredMetadata($row)!==$metadata) {
+        $pdo->rollBack();fail(409,'metadata_mismatch','Код уже зарегистрирован с другими условиями');
+    }
     if ($action==='reserve') {
         if ($state==='disabled') { $pdo->rollBack(); fail(409,'disabled','Промокод отключен'); }
         if ($state==='used') { $pdo->rollBack(); fail(409,'used','Промокод уже использован'); }
         if ($state==='reserved' && $owner!==$token) { $pdo->rollBack(); fail(409,'reserved','Промокод уже зарезервирован другой кассой'); }
+        if ($isExtended && (int)$row['site_managed']===1 &&
+            ((int)$row['user_id']<=0 || $row['valid_from']===null || $row['valid_until']===null)) {
+            $pdo->rollBack();fail(409,'not_assigned','Промокод ещё не выдан покупателю');
+        }
+        // Extended reservations also validate the immutable terms on a replay.
+        if ($isExtended && promoStoredMetadata($row)!==$metadata) {
+            $pdo->rollBack();fail(409,'metadata_mismatch','Условия промокода не совпадают с сервером');
+        }
         if ($state==='active') {
-            // Compare the exact terms that the cashier is about to apply.
-            // Legacy test codes without metadata remain compatible with the old API test.
-            $stored=[$row['valid_from'],$row['valid_until'],$row['promo_type'],$row['discount_percent'],$row['product_sku'],$row['gift_quantity']];
+            // Compare exact terms; managed dates are taken from the server.
+            // Legacy test codes without metadata remain compatible.
+            $stored=promoStoredMetadata($row);
             $hasMetadata=count(array_filter($stored,static function($v){return $v!==null;}))>0;
             if ($hasMetadata || $metadata!==null) {
                 if ($metadata===null || $stored!==$metadata) {
                     $pdo->rollBack();
                     fail(409,'metadata_mismatch','Условия промокода не совпадают с сервером. Выполните обмен РИБ или проверьте настройки промокода.');
                 }
-                $today=(new DateTimeImmutable('now',new DateTimeZone('Europe/Moscow')))->format('Y-m-d');
+                $today=(new DateTimeImmutable('now',new DateTimeZone('Europe/Simferopol')))->format('Y-m-d');
                 if ($today<$row['valid_from'] || $today>$row['valid_until']) {
                     $pdo->rollBack();
                     fail(409,'expired','Срок действия промокода истек или еще не наступил');
@@ -174,6 +242,7 @@ try {
         } else { $pdo->rollBack(); fail(409,'owner','Нет действующего резерва этого чека'); }
     }
     $pdo->commit();
+    if ($isExtended) reply(200,['ok'=>true,'status'=>$state,'metadata'=>promoResponseMetadata($row)]);
     success($state);
 } catch (Throwable $e) {
     if (isset($pdo) && $pdo->inTransaction()) $pdo->rollBack();
