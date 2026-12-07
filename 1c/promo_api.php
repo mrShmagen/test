@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='promo-templates-v3';
+    $body['api_revision']='promo-templates-v4-lifecycle';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -266,7 +266,7 @@ try {
     $action = $d['action'] ?? '';
     $code = $d['code'] ?? '';
     $token = $d['reservation_id'] ?? '';
-    if (!is_string($action) || !in_array($action,['create','create_batch','status','reserve','release','redeem','template_publish','template_status','template_activate'],true))
+    if (!is_string($action) || !in_array($action,['create','create_batch','status','reserve','release','redeem','template_publish','template_status','template_activate','disable','enable','delete'],true))
         fail(400,'action','Неизвестная операция');
     $templateAction=in_array($action,['template_publish','template_status','template_activate'],true);
     if (!$templateAction && $action!=='create_batch' && (!is_string($code) || !preg_match('/\A[\p{Lu}\p{N}_-]{1,10}\z/u',$code)))
@@ -276,7 +276,7 @@ try {
         fail(400,'token','Некорректный идентификатор резерва');
     $pdo = new PDO('mysql:host='.$cfg['host'].';dbname='.$cfg['database'].';charset=utf8mb4',
         $cfg['username'],$cfg['password'],[PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
-    $metadata=in_array($action,['create','create_batch','reserve'],true) ? promoMetadata($d) : null;
+    $metadata=in_array($action,['create','create_batch','reserve','enable'],true) ? promoMetadata($d) : null;
     // Deploy safely before the additive SQL migration: legacy clients still work.
     $columns=$pdo->query('SHOW COLUMNS FROM promo_codes')->fetchAll(PDO::FETCH_COLUMN);
     $extended=!array_diff(['site_managed','product_group_guid','include_subgroups','user_id'],$columns);
@@ -290,7 +290,7 @@ try {
         if (!$hasTemplates||!$extended||!$hasExclusions) fail(503,'migration_required','Выполните SQL шаблонов');
         templateHandle($pdo,$action,$d);
     }
-    $ref=in_array($action,['create','create_batch','reserve'],true)?templateRef($d):null;
+    $ref=in_array($action,['create','create_batch','reserve','enable'],true)?templateRef($d):null;
     if ($ref!==null && (!$hasTemplates||!$extended||!$hasExclusions)) fail(503,'migration_required','Выполните SQL шаблонов');
     if ($ref!==null && ($metadata[6]??0)!==1) fail(400,'template_metadata','Код шаблона должен иметь срок, устанавливаемый сайтом');
     if ($action==='create_batch') {
@@ -358,10 +358,51 @@ try {
     $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity'.$extra.' FROM promo_codes WHERE code=? FOR UPDATE');
     $q->execute([$code]);
     $row=$q->fetch(PDO::FETCH_ASSOC);
-    if (!$row) { $pdo->rollBack(); fail(404,'not_found','Промокод не зарегистрирован на сервере'); }
+    if (!$row) {
+        $pdo->rollBack();
+        if (in_array($action,['disable','delete'],true)) reply(200,['ok'=>true,'status'=>'missing']);
+        fail(404,'not_found','Промокод не зарегистрирован на сервере');
+    }
     $state=$row['status'];
     $owner=$row['reservation_id'];
     $isExtended=$extended&&((int)$row['site_managed']===1||$row['promo_type']==='gift_group');
+    // All lifecycle operations share the code row lock with website issuance and POS.
+    if (in_array($action,['disable','enable','delete'],true)) {
+        if (!$extended) templateAbort($pdo,503,'migration_required','Требуются поля владельца и режима срока');
+        $assigned=$row['user_id']!==null ||
+            ((int)$row['site_managed']===1 && ($row['valid_from']!==null || $row['valid_until']!==null));
+        if ($action==='enable') {
+            if (templateStoredRef($row)!==$ref || promoStoredMetadata($row)!==$metadata)
+                templateAbort($pdo,409,'metadata_mismatch','Нельзя восстановить код: условия в 1С и MySQL отличаются');
+            // Idempotent retry: a prior successful enable may already be followed
+            // by issuance, reserve or redemption. Never change those states.
+            if (in_array($state,['active','reserved','used'],true)) {
+                $pdo->commit();reply(200,['ok'=>true,'status'=>$state,'changed'=>false]);
+            }
+            if ($state!=='disabled'||$assigned||$owner!==null)
+                templateAbort($pdo,409,'assigned','Нельзя восстановить выданный или зарезервированный код');
+            $q=$pdo->prepare("UPDATE promo_codes SET status='active' WHERE code=?");
+            $q->execute([$code]);$pdo->commit();
+            reply(200,['ok'=>true,'status'=>'active','changed'=>true]);
+        }
+        // Keep used rows and their historical ownership, dates and receipt reserve.
+        if ($state==='used') {
+            $pdo->commit();reply(200,['ok'=>true,'status'=>'used','changed'=>false,'history_preserved'=>true]);
+        }
+        if ($state==='reserved'||$owner!==null)
+            templateAbort($pdo,409,'reserved','Промокод зарезервирован на кассе. Удаление запрещено');
+        if ($assigned) templateAbort($pdo,409,'assigned','Промокод выдан покупателю. Удаление запрещено');
+        if (!in_array($state,['active','disabled'],true))
+            templateAbort($pdo,409,'state','Неизвестный статус промокода');
+        if ($action==='disable') {
+            if ($state==='active') {
+                $q=$pdo->prepare("UPDATE promo_codes SET status='disabled' WHERE code=?");$q->execute([$code]);
+            }
+            $pdo->commit();reply(200,['ok'=>true,'status'=>'disabled','changed'=>$state==='active']);
+        }
+        $q=$pdo->prepare('DELETE FROM promo_codes WHERE code=?');$q->execute([$code]);
+        $pdo->commit();reply(200,['ok'=>true,'status'=>'deleted','changed'=>true]);
+    }
     if (in_array($action,['create','reserve'],true) && templateStoredRef($row)!==$ref) {
         templateAbort($pdo,409,'template_mismatch','Шаблон или версия промокода не совпадают с сервером');
     }
