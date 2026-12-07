@@ -6,6 +6,8 @@ ini_set('display_errors', '0');
 
 function reply(int $http, array $body): void {
     http_response_code($http);
+    // Non-sensitive deployment marker: also visible on the normal GET method rejection.
+    $body['api_revision']='site-managed-groups-v1';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
