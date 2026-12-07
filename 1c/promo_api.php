@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='site-managed-groups-v1';
+    $body['api_revision']='site-managed-groups-v2-exclusions';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -30,6 +30,27 @@ function promoDate($date): string {
     [$y,$mo,$day]=array_map('intval',explode('-',$date));
     if ($y<1000 || !checkdate($mo,$day,$y)) fail(400,'date','Некорректная дата');
     return $date;
+}
+// Canonical sorted unique GUID list. Empty lists retain legacy metadata/hash.
+function promoExclusions($value): array {
+    if (!is_array($value) || array_values($value)!==$value)
+        fail(400,'exclusions','Исключения должны быть списком GUID товаров');
+    $result=[];
+    foreach ($value as $guid) {
+        if (!is_string($guid) || !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i',$guid)
+            || $guid==='00000000-0000-0000-0000-000000000000')
+            fail(400,'exclusions','Некорректный GUID исключенного товара');
+        $result[strtolower($guid)]=true;
+    }
+    $result=array_keys($result);
+    sort($result,SORT_STRING);
+    return $result;
+}
+function promoStoredExclusions(array $row): array {
+    if (!isset($row['excluded_product_guids'])) return [];
+    $decoded=json_decode($row['excluded_product_guids'],true);
+    if (!is_array($decoded)) throw new RuntimeException('Invalid stored exclusions');
+    return promoExclusions($decoded);
 }
 function promoMetadata(array $d): ?array {
     if (!array_key_exists('metadata',$d)) return null;
@@ -78,13 +99,20 @@ function promoMetadata(array $d): ?array {
         $pct=number_format((float)$pct,2,'.','');
     } else fail(400,'type','Некорректный тип промокода');
     $base=[$from,$until,$type,$pct,$sku,$qty];
-    return ($managed || $type==='gift_group')?array_merge($base,[$managed,$guid,$subgroups]):$base;
+    $excluded=promoExclusions($m['excluded_product_guids']??[]);
+    if ($excluded && $type!=='gift_group') fail(400,'exclusions','Исключения допустимы только для подарка на выбор');
+    if ($managed || $type==='gift_group') $base=array_merge($base,[$managed,$guid,$subgroups]);
+    if ($excluded) $base[]=json_encode($excluded,JSON_UNESCAPED_SLASHES);
+    return $base;
 }
 function promoStoredMetadata(array $row): array {
     $managed=(int)($row['site_managed']??0);
     $base=[$managed?null:$row['valid_from'],$managed?null:$row['valid_until'],$row['promo_type'],$row['discount_percent'],$row['product_sku'],$row['gift_quantity']];
     if ($managed || $row['promo_type']==='gift_group') {
-        return array_merge($base,[$managed,$row['product_group_guid'],(int)$row['include_subgroups']]);
+        $base=array_merge($base,[$managed,$row['product_group_guid'],(int)$row['include_subgroups']]);
+        $excluded=promoStoredExclusions($row);
+        if ($excluded) $base[]=json_encode($excluded,JSON_UNESCAPED_SLASHES);
+        return $base;
     }
     return $base;
 }
@@ -95,13 +123,15 @@ function promoResponseMetadata(array $row): array {
         'valid_from'=>$row['valid_from'],'valid_until'=>$row['valid_until'],
         'promo_type'=>$row['promo_type'],'discount_percent'=>$row['discount_percent'],
         'product_sku'=>$row['product_sku'],'gift_quantity'=>$row['gift_quantity'],
-        'product_group_guid'=>$row['product_group_guid'],'include_subgroups'=>(bool)$row['include_subgroups']
+        'product_group_guid'=>$row['product_group_guid'],'include_subgroups'=>(bool)$row['include_subgroups'],
+        'excluded_product_guids'=>promoStoredExclusions($row)
     ];
 }
 function promoInsertSql(?array $metadata,bool $single): string {
     if ($metadata===null) $sql='INSERT INTO promo_codes(code) VALUES (?)';
     elseif (count($metadata)===6) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity) VALUES (?,?,?,?,?,?,?)';
-    else $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups) VALUES (?,?,?,?,?,?,?,?,?,?)';
+    elseif (count($metadata)===9) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups) VALUES (?,?,?,?,?,?,?,?,?,?)';
+    else $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups,excluded_product_guids) VALUES (?,?,?,?,?,?,?,?,?,?,?)';
     return $sql.($single?' ON DUPLICATE KEY UPDATE code=code':'');
 }
 
@@ -134,6 +164,9 @@ try {
     $extended=!array_diff(['site_managed','product_group_guid','include_subgroups','user_id'],$columns);
     if ($metadata!==null && count($metadata)>6 && !$extended)
         fail(503,'migration_required','Выполните SQL обновления промокодов');
+    $hasExclusions=in_array('excluded_product_guids',$columns,true);
+    if ($metadata!==null && count($metadata)>9 && !$hasExclusions)
+        fail(503,'migration_required','Выполните SQL добавления исключений');
     if ($action==='create_batch') {
         $id=$d['batch_id'] ?? '';
         $codes=$d['codes'] ?? null;
@@ -187,6 +220,7 @@ try {
     }
     $pdo->beginTransaction();
     $extra=$extended?',site_managed,product_group_guid,include_subgroups,user_id':'';
+    if ($hasExclusions) $extra.=',excluded_product_guids';
     $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity'.$extra.' FROM promo_codes WHERE code=? FOR UPDATE');
     $q->execute([$code]);
     $row=$q->fetch(PDO::FETCH_ASSOC);
