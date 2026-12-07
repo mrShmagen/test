@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='site-managed-groups-v2-exclusions';
+    $body['api_revision']='promo-templates-v3';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -124,14 +124,131 @@ function promoResponseMetadata(array $row): array {
         'promo_type'=>$row['promo_type'],'discount_percent'=>$row['discount_percent'],
         'product_sku'=>$row['product_sku'],'gift_quantity'=>$row['gift_quantity'],
         'product_group_guid'=>$row['product_group_guid'],'include_subgroups'=>(bool)$row['include_subgroups'],
-        'excluded_product_guids'=>promoStoredExclusions($row)
+        'excluded_product_guids'=>promoStoredExclusions($row),
+        'template_guid'=>$row['template_guid']??null,'template_version'=>isset($row['template_version'])?(int)$row['template_version']:null
     ];
 }
-function promoInsertSql(?array $metadata,bool $single): string {
+
+/* Versioned template registry. Publishing and activating are separate. */
+function templateGuid($v): string {
+    if (!is_string($v)||!preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i',$v)||strtolower($v)==='00000000-0000-0000-0000-000000000000')
+        fail(400,'template_guid','Некорректный GUID шаблона');
+    return strtolower($v);
+}
+function templateInt($v,int $min,int $max,string $field): int {
+    if (!is_int($v)&&!is_string($v)) fail(400,'template_parameter','Некорректное поле '.$field);
+    $i=filter_var($v,FILTER_VALIDATE_INT,['options'=>['min_range'=>$min,'max_range'=>$max]]);
+    if ($i===false) fail(400,'template_parameter','Некорректное поле '.$field);
+    return $i;
+}
+function templateRef(array $d): ?array {
+    $m=$d['metadata']??null;
+    if (!is_array($m)||(!array_key_exists('template_guid',$m)&&!array_key_exists('template_version',$m))) return null;
+    return [templateGuid($m['template_guid']??null),templateInt($m['template_version']??null,1,9999999999,'template_version')];
+}
+function templateStoredRef(array $r): ?array {
+    return isset($r['template_guid'])?[(string)$r['template_guid'],(int)$r['template_version']]:null;
+}
+function templateJSON(array $v): string {return json_encode($v,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES|JSON_THROW_ON_ERROR);}
+function templateAbort(PDO $p,int $http,string $error,string $message): void {
+    if ($p->inTransaction()) $p->rollBack();
+    fail($http,$error,$message);
+}
+function templateRow(PDO $p,string $guid,bool $lock=false): ?array {
+    $q=$p->prepare('SELECT * FROM promo_templates WHERE template_guid=?'.($lock?' FOR UPDATE':''));
+    $q->execute([$guid]);return $q->fetch(PDO::FETCH_ASSOC)?:null;
+}
+function templateVersionRow(PDO $p,string $guid,int $version): ?array {
+    $q=$p->prepare('SELECT metadata_json,metadata_hash FROM promo_template_versions WHERE template_guid=? AND template_version=?');
+    $q->execute([$guid,$version]);return $q->fetch(PDO::FETCH_ASSOC)?:null;
+}
+function templateStock(PDO $p,string $guid,int $version): int {
+    if ($version<1) return 0;
+    $q=$p->prepare("SELECT COUNT(*) FROM promo_codes WHERE template_guid=? AND template_version=? AND status='active'
+       AND user_id IS NULL AND reservation_id IS NULL AND site_managed=1 AND valid_from IS NULL AND valid_until IS NULL");
+    $q->execute([$guid,$version]);return (int)$q->fetchColumn();
+}
+function templateState(PDO $p,array $r): array {
+    $guid=$r['template_guid'];$current=(int)$r['current_version'];$active=(int)($r['active_version']??0);
+    $v=templateVersionRow($p,$guid,$current);
+    if (!$v) throw new RuntimeException('Template version missing');
+    $m=json_decode($v['metadata_json'],true,512,JSON_THROW_ON_ERROR);
+    $terms=['site_managed'=>true,'valid_from'=>null,'valid_until'=>null,'promo_type'=>$m[2],
+        'discount_percent'=>$m[3],'product_sku'=>$m[4],'gift_quantity'=>$m[5],
+        'product_group_guid'=>$m[7],'include_subgroups'=>(bool)$m[8],
+        'excluded_product_guids'=>isset($m[9])?json_decode($m[9],true,512,JSON_THROW_ON_ERROR):[]];
+    return ['template_guid'=>$guid,'name'=>$r['name'],'is_active'=>(bool)$r['is_active'],
+        'auto_replenish'=>(bool)$r['auto_replenish'],'min_stock'=>(int)$r['min_stock'],'target_stock'=>(int)$r['target_stock'],
+        'current_version'=>$current,'active_version'=>$active?:null,'revision'=>(int)$r['revision'],
+        'current_metadata'=>$terms,'current_free'=>templateStock($p,$guid,$current),'active_free'=>templateStock($p,$guid,$active)];
+}
+function templateHandle(PDO $p,string $action,array $d): void {
+    $guid=templateGuid($d['template_guid']??null);
+    if ($action==='template_status') {
+        $p->beginTransaction();$r=templateRow($p,$guid,true);
+        if (!$r) templateAbort($p,404,'template_not_found','Шаблон не зарегистрирован');
+        $state=templateState($p,$r);$p->commit();reply(200,['ok'=>true,'template'=>$state]);
+    }
+    $expected=templateInt($d['expected_revision']??null,0,PHP_INT_MAX-1,'expected_revision');
+    $version=templateInt($d['template_version']??null,1,9999999999,'template_version');
+    if ($action==='template_publish') {
+        $name=$d['name']??null;
+        if (!is_string($name)||!preg_match('/\A[^\p{C}]{1,150}\z/u',trim($name))) fail(400,'template_name','Укажите название шаблона (до 150 символов)');
+        $name=trim($name);$enabled=promoFlag($d['is_active']??false);$auto=promoFlag($d['auto_replenish']??false);
+        $min=templateInt($d['min_stock']??0,0,999999,'min_stock');$target=templateInt($d['target_stock']??0,0,999999,'target_stock');
+        if ($target<$min||($auto&&($min<1||$target<=$min))) fail(400,'template_stock','Для автопополнения задайте минимум больше 0 и целевой запас больше минимума');
+        $terms=promoMetadata($d);
+        if (!$terms||($terms[6]??0)!==1||templateRef($d)!==null) fail(400,'template_metadata','Шаблон должен задавать условия без дат');
+        $json=templateJSON($terms);$hash=hash('sha256',$json);
+        $p->beginTransaction();
+        $q=$p->prepare('INSERT INTO promo_templates(template_guid,name) VALUES (?,?) ON DUPLICATE KEY UPDATE template_guid=template_guid');$q->execute([$guid,$name]);
+        $r=templateRow($p,$guid,true);$current=(int)$r['current_version'];
+        $v=$current?templateVersionRow($p,$guid,$current):null;
+        if ($current&&!$v) throw new RuntimeException('Template version missing');
+        $same=$v&&hash_equals($v['metadata_hash'],$hash)&&$v['metadata_json']===$json;
+        $sameConfig=$r['name']===$name&&(int)$r['is_active']===$enabled&&(int)$r['auto_replenish']===$auto&&(int)$r['min_stock']===$min&&(int)$r['target_stock']===$target;
+        if ($current===$version&&$same&&$sameConfig) {
+            $state=templateState($p,$r);$p->commit();reply(200,['ok'=>true,'template'=>$state,'replayed'=>true]);
+        }
+        if ((int)$r['revision']!==$expected) templateAbort($p,409,'template_revision','Шаблон изменился. Получите актуальную версию');
+        if ($version!==($same?$current:$current+1)) templateAbort($p,409,'template_version','Некорректный номер версии шаблона');
+        if (!$same) {
+            $q=$p->prepare('INSERT INTO promo_template_versions(template_guid,template_version,metadata_json,metadata_hash) VALUES (?,?,?,?)');
+            $q->execute([$guid,$version,$json,$hash]);
+        }
+        $q=$p->prepare('UPDATE promo_templates SET name=?,is_active=?,auto_replenish=?,min_stock=?,target_stock=?,current_version=?,revision=revision+1 WHERE template_guid=?');
+        $q->execute([$name,$enabled,$auto,$min,$target,$version,$guid]);
+        $state=templateState($p,templateRow($p,$guid,true));$p->commit();reply(200,['ok'=>true,'template'=>$state,'replayed'=>false]);
+    }
+    // Call only after intended cash registers can redeem the new codes.
+    $p->beginTransaction();$r=templateRow($p,$guid,true);
+    if (!$r) templateAbort($p,404,'template_not_found','Шаблон не зарегистрирован');
+    if (!(int)$r['is_active']||(int)$r['current_version']!==$version) templateAbort($p,409,'template_version','Можно активировать только текущую версию включенного шаблона');
+    if ((int)$r['active_version']!==$version) {
+        if ((int)$r['revision']!==$expected) templateAbort($p,409,'template_revision','Шаблон изменился');
+        if (templateStock($p,$guid,$version)<1) templateAbort($p,409,'template_empty','Нет свободных промокодов новой версии');
+        $q=$p->prepare('UPDATE promo_templates SET active_version=?,revision=revision+1 WHERE template_guid=?');$q->execute([$version,$guid]);
+    }
+    $state=templateState($p,templateRow($p,$guid,true));$p->commit();reply(200,['ok'=>true,'template'=>$state]);
+}
+function templateCheckNewCode(PDO $p,?array $ref,?array $metadata): void {
+    if ($ref===null) return;
+    if (!$p->inTransaction()) throw new LogicException('Template transaction required');
+    [$guid,$version]=$ref;$r=templateRow($p,$guid,true);
+    if (!$r||!(int)$r['is_active']||(int)$r['current_version']!==$version) templateAbort($p,409,'template_version','Новые коды создаются по текущей версии включенного шаблона');
+    $v=templateVersionRow($p,$guid,$version);
+    if (!$v||$metadata===null||$v['metadata_json']!==templateJSON($metadata)) templateAbort($p,409,'template_metadata','Условия не совпадают с опубликованной версией шаблона');
+}
+
+function promoInsertSql(?array $metadata,bool $single,?array $ref=null): string {
     if ($metadata===null) $sql='INSERT INTO promo_codes(code) VALUES (?)';
     elseif (count($metadata)===6) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity) VALUES (?,?,?,?,?,?,?)';
     elseif (count($metadata)===9) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups) VALUES (?,?,?,?,?,?,?,?,?,?)';
     else $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups,excluded_product_guids) VALUES (?,?,?,?,?,?,?,?,?,?,?)';
+    if ($ref!==null) {
+        $sql=str_replace(') VALUES (',',template_guid,template_version) VALUES (',$sql);
+        $sql=substr($sql,0,-1).',?,?)';
+    }
     return $sql.($single?' ON DUPLICATE KEY UPDATE code=code':'');
 }
 
@@ -149,9 +266,10 @@ try {
     $action = $d['action'] ?? '';
     $code = $d['code'] ?? '';
     $token = $d['reservation_id'] ?? '';
-    if (!is_string($action) || !in_array($action,['create','create_batch','status','reserve','release','redeem'],true))
+    if (!is_string($action) || !in_array($action,['create','create_batch','status','reserve','release','redeem','template_publish','template_status','template_activate'],true))
         fail(400,'action','Неизвестная операция');
-    if ($action!=='create_batch' && (!is_string($code) || !preg_match('/\A[\p{Lu}\p{N}_-]{1,10}\z/u',$code)))
+    $templateAction=in_array($action,['template_publish','template_status','template_activate'],true);
+    if (!$templateAction && $action!=='create_batch' && (!is_string($code) || !preg_match('/\A[\p{Lu}\p{N}_-]{1,10}\z/u',$code)))
         fail(400,'code','Некорректный промокод');
     if (in_array($action,['reserve','release','redeem'],true) &&
         (!is_string($token) || !preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i',$token)))
@@ -167,6 +285,14 @@ try {
     $hasExclusions=in_array('excluded_product_guids',$columns,true);
     if ($metadata!==null && count($metadata)>9 && !$hasExclusions)
         fail(503,'migration_required','Выполните SQL добавления исключений');
+    $hasTemplates=!array_diff(['template_guid','template_version'],$columns);
+    if ($templateAction) {
+        if (!$hasTemplates||!$extended||!$hasExclusions) fail(503,'migration_required','Выполните SQL шаблонов');
+        templateHandle($pdo,$action,$d);
+    }
+    $ref=in_array($action,['create','create_batch','reserve'],true)?templateRef($d):null;
+    if ($ref!==null && (!$hasTemplates||!$extended||!$hasExclusions)) fail(503,'migration_required','Выполните SQL шаблонов');
+    if ($ref!==null && ($metadata[6]??0)!==1) fail(400,'template_metadata','Код шаблона должен иметь срок, устанавливаемый сайтом');
     if ($action==='create_batch') {
         $id=$d['batch_id'] ?? '';
         $codes=$d['codes'] ?? null;
@@ -183,7 +309,7 @@ try {
             fail(400,'duplicates','Повторяющиеся коды внутри партии');
         sort($codes,SORT_STRING);
         $legacyHash=hash('sha256',json_encode($codes));
-        $hash=$metadata===null ? $legacyHash : hash('sha256',json_encode([$codes,$metadata],JSON_UNESCAPED_UNICODE));
+        $hash=$metadata===null ? $legacyHash : hash('sha256',json_encode($ref===null?[$codes,$metadata]:[$codes,$metadata,$ref],JSON_UNESCAPED_UNICODE));
         $pdo->beginTransaction();
         // Serialize retries by the same batch ID. A committed row always means
         // that every code in this batch was inserted in the same transaction.
@@ -198,9 +324,10 @@ try {
             fail(409,'batch_mismatch','Идентификатор партии уже использован для другого набора кодов');
         }
         if ($new) {
-            $insert=$pdo->prepare(promoInsertSql($metadata,false));
+            templateCheckNewCode($pdo,$ref,$metadata);
+            $insert=$pdo->prepare(promoInsertSql($metadata,false,$ref));
             foreach ($codes as $c) {
-                try { $insert->execute($metadata===null ? [$c] : array_merge([$c],$metadata)); }
+                try { $insert->execute(array_merge([$c],$metadata??[],$ref??[])); }
                 catch (PDOException $e) {
                     if ((int)($e->errorInfo[1] ?? 0)===1062) {
                         $pdo->rollBack();
@@ -213,14 +340,21 @@ try {
         $pdo->commit();
         reply(200,['ok'=>true,'batch_id'=>$id,'count'=>(int)$batch['code_count'],'replayed'=>!$new]);
     }
-    if ($action==='create') {
-        // Idempotent registration; never reset a reserved or used promo.
-        $q=$pdo->prepare(promoInsertSql($metadata,true));
-        $q->execute($metadata===null ? [$code] : array_merge([$code],$metadata));
-    }
     $pdo->beginTransaction();
+    if ($action==='create') {
+        if ($ref!==null) {
+            // Lock in template -> code order. Existing codes can be retried after version changes.
+            templateRow($pdo,$ref[0],true);
+            $existing=$pdo->prepare('SELECT code FROM promo_codes WHERE code=? FOR UPDATE');
+            $existing->execute([$code]);
+            if (!$existing->fetchColumn()) templateCheckNewCode($pdo,$ref,$metadata);
+        }
+        $q=$pdo->prepare(promoInsertSql($metadata,true,$ref));
+        $q->execute(array_merge([$code],$metadata??[],$ref??[]));
+    }
     $extra=$extended?',site_managed,product_group_guid,include_subgroups,user_id':'';
     if ($hasExclusions) $extra.=',excluded_product_guids';
+    if ($hasTemplates) $extra.=',template_guid,template_version';
     $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity'.$extra.' FROM promo_codes WHERE code=? FOR UPDATE');
     $q->execute([$code]);
     $row=$q->fetch(PDO::FETCH_ASSOC);
@@ -228,6 +362,9 @@ try {
     $state=$row['status'];
     $owner=$row['reservation_id'];
     $isExtended=$extended&&((int)$row['site_managed']===1||$row['promo_type']==='gift_group');
+    if (in_array($action,['create','reserve'],true) && templateStoredRef($row)!==$ref) {
+        templateAbort($pdo,409,'template_mismatch','Шаблон или версия промокода не совпадают с сервером');
+    }
     if ($action==='create' && ($isExtended||($metadata!==null&&count($metadata)>6)) && promoStoredMetadata($row)!==$metadata) {
         $pdo->rollBack();fail(409,'metadata_mismatch','Код уже зарегистрирован с другими условиями');
     }
