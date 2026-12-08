@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='promo-templates-v5-group-policy';
+    $body['api_revision']='promo-templates-v6-live-quantity';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -123,6 +123,7 @@ function promoResponseMetadata(array $row): array {
         'valid_from'=>$row['valid_from'],'valid_until'=>$row['valid_until'],
         'promo_type'=>$row['promo_type'],'discount_percent'=>$row['discount_percent'],
         'product_sku'=>$row['product_sku'],'gift_quantity'=>$row['gift_quantity'],
+        'effective_gift_quantity'=>$row['effective_gift_quantity']??$row['gift_quantity'],
         'product_group_guid'=>$row['product_group_guid'],'include_subgroups'=>(bool)$row['include_subgroups'],
         'excluded_product_guids'=>promoStoredExclusions($row),
         'effective_excluded_product_guids'=>$row['effective_excluded_product_guids']??promoStoredExclusions($row),
@@ -374,7 +375,16 @@ try {
         $pdo->commit();
         reply(200,['ok'=>true,'batch_id'=>$id,'count'=>(int)$batch['code_count'],'replayed'=>!$new]);
     }
+    $hasReservedQuantity=in_array('reserved_gift_quantity',$columns,true);
+    // Acquire template lock before the code lock, in the same order as
+    // publication and website issuance. The preliminary read is outside the transaction.
+    $quantityTemplateGuid=null;
+    if ($hasTemplates && in_array($action,['status','reserve'],true)) {
+        $q=$pdo->prepare("SELECT template_guid FROM promo_codes WHERE code=? AND promo_type IN ('gift','gift_group')");
+        $q->execute([$code]);$quantityTemplateGuid=$q->fetchColumn()?:null;
+    }
     $pdo->beginTransaction();
+    $quantityTemplate=$quantityTemplateGuid!==null?templateRow($pdo,$quantityTemplateGuid,true):null;
     if ($action==='create') {
         if ($ref!==null) {
             // Lock in template -> code order. Existing codes can be retried after version changes.
@@ -389,6 +399,7 @@ try {
     $extra=$extended?',site_managed,product_group_guid,include_subgroups,user_id':'';
     if ($hasExclusions) $extra.=',excluded_product_guids';
     if ($hasTemplates) $extra.=',template_guid,template_version';
+    if ($hasReservedQuantity) $extra.=',reserved_gift_quantity';
     $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity'.$extra.' FROM promo_codes WHERE code=? FOR UPDATE');
     $q->execute([$code]);
     $row=$q->fetch(PDO::FETCH_ASSOC);
@@ -443,6 +454,36 @@ try {
     if ($action==='create' && ($isExtended||($metadata!==null&&count($metadata)>6)) && promoStoredMetadata($row)!==$metadata) {
         $pdo->rollBack();fail(409,'metadata_mismatch','Код уже зарегистрирован с другими условиями');
     }
+    // Quantity is live per template, independently of the historical code
+    // metadata. Do not copy quantities between different products/groups/types.
+    $templateGift=$isExtended&&isset($row['template_guid'])&&in_array($row['promo_type'],['gift','gift_group'],true);
+    if ($templateGift && in_array($action,['status','reserve'],true)) {
+        if (!$hasReservedQuantity)
+            templateAbort($pdo,503,'migration_required','Выполните SQL актуального количества подарка');
+        if ($quantityTemplateGuid!==$row['template_guid']||!$quantityTemplate)
+            templateAbort($pdo,409,'template_metadata','Шаблон подарка недоступен. Повторите операцию');
+        $quantity=(string)$row['gift_quantity'];
+        if (in_array($state,['reserved','used'],true)) {
+            // Existing reservations keep the accepted quantity, including retries.
+            $quantity=(string)($row['reserved_gift_quantity']??$row['gift_quantity']);
+        } else {
+            $v=templateVersionRow($pdo,$quantityTemplateGuid,(int)$quantityTemplate['current_version']);
+            if (!$v) throw new RuntimeException('Template current version missing');
+            $terms=json_decode($v['metadata_json'],true,512,JSON_THROW_ON_ERROR);
+            $sameProduct=$terms[2]===$row['promo_type'] &&
+                ($row['promo_type']==='gift_group'?$terms[7]===$row['product_group_guid']:$terms[4]===$row['product_sku']);
+            if ($sameProduct) $quantity=(string)$terms[5];
+        }
+        $row['effective_gift_quantity']=$quantity;
+        if ($action==='reserve'&&$state==='active') {
+            if (($d['metadata']['use_effective_gift_quantity']??false)!==true)
+                templateAbort($pdo,409,'quantity_update_required','Обновите РМК для получения актуального количества подарка');
+            $expectedQuantity=$d['metadata']['expected_effective_gift_quantity']??null;
+            if ($expectedQuantity!==null&&(!is_numeric($expectedQuantity)||!is_finite((float)$expectedQuantity)||
+                abs((float)$expectedQuantity-(float)$quantity)>0.0000001))
+                templateAbort($pdo,409,'gift_quantity_changed','Количество подарка изменилось. Введите промокод повторно');
+        }
+    }
     // Resolve current group policy under lock before a new reservation.
     // Once reserved, a checkout may finish on the policy accepted at reserve.
     if ($isExtended && $row['promo_type']==='gift_group' && in_array($action,['status','reserve'],true)) {
@@ -487,15 +528,21 @@ try {
                     fail(409,'expired','Срок действия промокода истек или еще не наступил');
                 }
             }
-            $q=$pdo->prepare("UPDATE promo_codes SET status='reserved',reservation_id=?,reserved_at=NOW() WHERE code=?");
-            $q->execute([$token,$code]); $state='reserved';
+            if ($templateGift) {
+                $q=$pdo->prepare("UPDATE promo_codes SET status='reserved',reservation_id=?,reserved_at=NOW(),reserved_gift_quantity=? WHERE code=?");
+                $q->execute([$token,$row['effective_gift_quantity'],$code]);
+            } else {
+                $q=$pdo->prepare("UPDATE promo_codes SET status='reserved',reservation_id=?,reserved_at=NOW() WHERE code=?");
+                $q->execute([$token,$code]);
+            }
+            $state='reserved';
         }
     } elseif ($action==='release') {
         if ($state==='disabled') { $pdo->rollBack(); fail(409,'disabled','Промокод отключен'); }
         if ($state==='used') { $pdo->rollBack(); fail(409,'used','Использованный промокод нельзя освободить'); }
         if ($state==='reserved') {
             if ($owner!==$token) { $pdo->rollBack(); fail(409,'owner','Резерв принадлежит другой кассе'); }
-            $q=$pdo->prepare("UPDATE promo_codes SET status='active',reservation_id=NULL,reserved_at=NULL WHERE code=?");
+            $q=$pdo->prepare("UPDATE promo_codes SET status='active',reservation_id=NULL,reserved_at=NULL".($hasReservedQuantity?",reserved_gift_quantity=NULL":"")." WHERE code=?");
             $q->execute([$code]); $state='active';
         }
     } elseif ($action==='redeem') {
