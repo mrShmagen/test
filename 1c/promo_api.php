@@ -303,12 +303,10 @@ function templateHandle(PDO $p,string $action,array $d): void {
     $p->beginTransaction();$r=templateRow($p,$guid,true);
     if (!$r) templateAbort($p,404,'template_not_found','Шаблон не зарегистрирован');
     if (!(int)$r['is_active']||(int)$r['current_version']!==$version) templateAbort($p,409,'template_version','Можно активировать только текущую версию включенного шаблона');
-    // Storage-only rollout. Do not expose new codes to a cashier that cannot yet enforce these rules.
+    // New types may be issued after activation; old RMKs remain blocked by
+    // the explicit rmk_discount_rules_v1 check in reserve.
     $v=templateVersionRow($p,$guid,$version);
     if (!$v) throw new RuntimeException('Template version missing');
-    $activationTerms=json_decode($v['metadata_json'],true,512,JSON_THROW_ON_ERROR);
-    if (count($activationTerms)===12)
-        templateAbort($p,409,'rmk_upgrade_required','Новая скидка пока не готова к выдаче: требуется обновление РМК');
     if ((int)$r['active_version']!==$version) {
         if ((int)$r['revision']!==$expected) templateAbort($p,409,'template_revision','Шаблон изменился');
         if (templateStock($p,$guid,$version)<1) templateAbort($p,409,'template_empty','Нет свободных промокодов новой версии');
