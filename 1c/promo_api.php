@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='promo-templates-v6-live-quantity';
+    $body['api_revision']='promo-templates-v7-discount-storage';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -52,6 +52,20 @@ function promoStoredExclusions(array $row): array {
     if (!is_array($decoded)) throw new RuntimeException('Invalid stored exclusions');
     return promoExclusions($decoded);
 }
+// Group filters are immutable per issued discount code at this stage.
+// Store sorted unique GUID lists; null columns denote legacy metadata.
+function promoGroupList($value): array {
+    if (!is_array($value)||count($value)>200) fail(400,'groups','Допустимо до 200 групп в списке');
+    return promoExclusions($value);
+}
+function promoStoredGroupList(array $row,string $field): array {
+    if (!isset($row[$field])) return [];
+    $decoded=json_decode($row[$field],true,512,JSON_THROW_ON_ERROR);
+    return promoGroupList($decoded);
+}
+function promoHasGroupRules(array $row): bool {
+    return isset($row['allowed_group_guids'])||isset($row['excluded_group_guids'])||($row['promo_type']??null)==='welcome_discount';
+}
 function promoMetadata(array $d): ?array {
     if (!array_key_exists('metadata',$d)) return null;
     $m=$d['metadata'];
@@ -91,16 +105,33 @@ function promoMetadata(array $d): ?array {
             $guid=strtolower($guid);
             $subgroups=promoFlag($m['include_subgroups']??true);
         }
-    } elseif ($type==='discount') {
+    } elseif (in_array($type,['discount','welcome_discount'],true)) {
         $pct=$m['discount_percent']??null;
         if (!is_numeric($pct) || !is_finite((float)$pct) || (float)$pct<=0 || (float)$pct>100
             || abs((float)$pct-round((float)$pct,2))>0.0000001)
             fail(400,'discount','Некорректный процент скидки');
         $pct=number_format((float)$pct,2,'.','');
     } else fail(400,'type','Некорректный тип промокода');
-    $base=[$from,$until,$type,$pct,$sku,$qty];
+    $allowedGroups=promoGroupList($m['allowed_group_guids']??[]);
+    $excludedGroups=promoGroupList($m['excluded_group_guids']??[]);
     $excluded=promoExclusions($m['excluded_product_guids']??[]);
-    if ($excluded && $type!=='gift_group') fail(400,'exclusions','Исключения допустимы только для подарка на выбор');
+    $discountType=in_array($type,['discount','welcome_discount'],true);
+    if (($allowedGroups||$excludedGroups)&&!$discountType)
+        fail(400,'groups','Списки групп допустимы только для скидок');
+    if ($excluded && $type!=='gift_group'&&!$discountType)
+        fail(400,'exclusions','Исключения недопустимы для этого типа');
+    if ($type==='welcome_discount') {
+        if (!$managed||!$allowedGroups) fail(400,'welcome','Приветственная скидка требует групп товаров и срока, назначаемого сайтом');
+        $q=$m['gift_quantity']??null;
+        if (!is_numeric($q)||(float)$q!==2.0) fail(400,'welcome_quantity','Количество приветственной скидки строго 2');
+        $qty='2.000';
+    }
+    $newRules=$discountType&&($allowedGroups||$excludedGroups||$excluded||$type==='welcome_discount');
+    if ($newRules) $subgroups=promoFlag($m['include_subgroups']??true);
+    $base=[$from,$until,$type,$pct,$sku,$qty];
+    if ($newRules) return array_merge($base,[$managed,null,$subgroups,
+        $excluded?json_encode($excluded,JSON_UNESCAPED_SLASHES):null,
+        json_encode($allowedGroups,JSON_UNESCAPED_SLASHES),json_encode($excludedGroups,JSON_UNESCAPED_SLASHES)]);
     if ($managed || $type==='gift_group') $base=array_merge($base,[$managed,$guid,$subgroups]);
     if ($excluded) $base[]=json_encode($excluded,JSON_UNESCAPED_SLASHES);
     return $base;
@@ -108,6 +139,13 @@ function promoMetadata(array $d): ?array {
 function promoStoredMetadata(array $row): array {
     $managed=(int)($row['site_managed']??0);
     $base=[$managed?null:$row['valid_from'],$managed?null:$row['valid_until'],$row['promo_type'],$row['discount_percent'],$row['product_sku'],$row['gift_quantity']];
+    if (promoHasGroupRules($row)) {
+        $excluded=promoStoredExclusions($row);
+        return array_merge($base,[$managed,null,(int)$row['include_subgroups'],
+            $excluded?json_encode($excluded,JSON_UNESCAPED_SLASHES):null,
+            json_encode(promoStoredGroupList($row,'allowed_group_guids'),JSON_UNESCAPED_SLASHES),
+            json_encode(promoStoredGroupList($row,'excluded_group_guids'),JSON_UNESCAPED_SLASHES)]);
+    }
     if ($managed || $row['promo_type']==='gift_group') {
         $base=array_merge($base,[$managed,$row['product_group_guid'],(int)$row['include_subgroups']]);
         $excluded=promoStoredExclusions($row);
@@ -127,6 +165,8 @@ function promoResponseMetadata(array $row): array {
         'product_group_guid'=>$row['product_group_guid'],'include_subgroups'=>(bool)$row['include_subgroups'],
         'excluded_product_guids'=>promoStoredExclusions($row),
         'effective_excluded_product_guids'=>$row['effective_excluded_product_guids']??promoStoredExclusions($row),
+        'allowed_group_guids'=>promoStoredGroupList($row,'allowed_group_guids'),
+        'excluded_group_guids'=>promoStoredGroupList($row,'excluded_group_guids'),
         'template_guid'=>$row['template_guid']??null,'template_version'=>isset($row['template_version'])?(int)$row['template_version']:null
     ];
 }
@@ -179,6 +219,10 @@ function templateState(PDO $p,array $r): array {
         'discount_percent'=>$m[3],'product_sku'=>$m[4],'gift_quantity'=>$m[5],
         'product_group_guid'=>$m[7],'include_subgroups'=>(bool)$m[8],
         'excluded_product_guids'=>isset($m[9])?json_decode($m[9],true,512,JSON_THROW_ON_ERROR):[]];
+    if (count($m)===12) {
+        $terms['allowed_group_guids']=json_decode($m[10],true,512,JSON_THROW_ON_ERROR);
+        $terms['excluded_group_guids']=json_decode($m[11],true,512,JSON_THROW_ON_ERROR);
+    }
     return ['template_guid'=>$guid,'name'=>$r['name'],'is_active'=>(bool)$r['is_active'],
         'auto_replenish'=>(bool)$r['auto_replenish'],'min_stock'=>(int)$r['min_stock'],'target_stock'=>(int)$r['target_stock'],
         'current_version'=>$current,'active_version'=>$active?:null,'revision'=>(int)$r['revision'],
@@ -259,6 +303,12 @@ function templateHandle(PDO $p,string $action,array $d): void {
     $p->beginTransaction();$r=templateRow($p,$guid,true);
     if (!$r) templateAbort($p,404,'template_not_found','Шаблон не зарегистрирован');
     if (!(int)$r['is_active']||(int)$r['current_version']!==$version) templateAbort($p,409,'template_version','Можно активировать только текущую версию включенного шаблона');
+    // Storage-only rollout. Do not expose new codes to a cashier that cannot yet enforce these rules.
+    $v=templateVersionRow($p,$guid,$version);
+    if (!$v) throw new RuntimeException('Template version missing');
+    $activationTerms=json_decode($v['metadata_json'],true,512,JSON_THROW_ON_ERROR);
+    if (count($activationTerms)===12)
+        templateAbort($p,409,'rmk_upgrade_required','Новая скидка пока не готова к выдаче: требуется обновление РМК');
     if ((int)$r['active_version']!==$version) {
         if ((int)$r['revision']!==$expected) templateAbort($p,409,'template_revision','Шаблон изменился');
         if (templateStock($p,$guid,$version)<1) templateAbort($p,409,'template_empty','Нет свободных промокодов новой версии');
@@ -279,6 +329,7 @@ function promoInsertSql(?array $metadata,bool $single,?array $ref=null): string 
     if ($metadata===null) $sql='INSERT INTO promo_codes(code) VALUES (?)';
     elseif (count($metadata)===6) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity) VALUES (?,?,?,?,?,?,?)';
     elseif (count($metadata)===9) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups) VALUES (?,?,?,?,?,?,?,?,?,?)';
+    elseif (count($metadata)===12) $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups,excluded_product_guids,allowed_group_guids,excluded_group_guids) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)';
     else $sql='INSERT INTO promo_codes(code,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity,site_managed,product_group_guid,include_subgroups,excluded_product_guids) VALUES (?,?,?,?,?,?,?,?,?,?,?)';
     if ($ref!==null) {
         $sql=str_replace(') VALUES (',',template_guid,template_version) VALUES (',$sql);
@@ -320,6 +371,10 @@ try {
     $hasExclusions=in_array('excluded_product_guids',$columns,true);
     if ($metadata!==null && count($metadata)>9 && !$hasExclusions)
         fail(503,'migration_required','Выполните SQL добавления исключений');
+    $hasGroupLists=!array_diff(['allowed_group_guids','excluded_group_guids'],$columns);
+    $groupMeta=$action==='template_publish'?promoMetadata($d):$metadata;
+    if ($groupMeta!==null&&count($groupMeta)===12&&!$hasGroupLists)
+        fail(503,'migration_required','Выполните SQL списков групп скидок');
     $hasTemplates=!array_diff(['template_guid','template_version'],$columns);
     if ($templateAction) {
         if (!$hasTemplates||!$extended||!$hasExclusions) fail(503,'migration_required','Выполните SQL шаблонов');
@@ -400,6 +455,7 @@ try {
     if ($hasExclusions) $extra.=',excluded_product_guids';
     if ($hasTemplates) $extra.=',template_guid,template_version';
     if ($hasReservedQuantity) $extra.=',reserved_gift_quantity';
+    if ($hasGroupLists) $extra.=',allowed_group_guids,excluded_group_guids';
     $q=$pdo->prepare('SELECT status,reservation_id,valid_from,valid_until,promo_type,discount_percent,product_sku,gift_quantity'.$extra.' FROM promo_codes WHERE code=? FOR UPDATE');
     $q->execute([$code]);
     $row=$q->fetch(PDO::FETCH_ASSOC);
@@ -410,7 +466,9 @@ try {
     }
     $state=$row['status'];
     $owner=$row['reservation_id'];
-    $isExtended=$extended&&((int)$row['site_managed']===1||$row['promo_type']==='gift_group');
+    $isExtended=$extended&&((int)$row['site_managed']===1||$row['promo_type']==='gift_group'||promoHasGroupRules($row));
+    if ($action==='reserve'&&promoHasGroupRules($row))
+        templateAbort($pdo,409,'rmk_upgrade_required','Новая скидка пока не поддерживается РМК');
     // All lifecycle operations share the code row lock with website issuance and POS.
     if (in_array($action,['disable','enable','delete'],true)) {
         if (!$extended) templateAbort($pdo,503,'migration_required','Требуются поля владельца и режима срока');
