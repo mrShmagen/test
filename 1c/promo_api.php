@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='promo-templates-v7-discount-storage';
+    $body['api_revision']='promo-templates-v8-discount-checkout';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -467,7 +467,7 @@ try {
     $state=$row['status'];
     $owner=$row['reservation_id'];
     $isExtended=$extended&&((int)$row['site_managed']===1||$row['promo_type']==='gift_group'||promoHasGroupRules($row));
-    if ($action==='reserve'&&promoHasGroupRules($row))
+    if ($action==='reserve'&&promoHasGroupRules($row)&&($d['metadata']['rmk_discount_rules_v1']??false)!==true)
         templateAbort($pdo,409,'rmk_upgrade_required','Новая скидка пока не поддерживается РМК');
     // All lifecycle operations share the code row lock with website issuance and POS.
     if (in_array($action,['disable','enable','delete'],true)) {
