@@ -1,5 +1,5 @@
 -- Target: u1677858_pivland_app; MySQL 5.7.44
--- Status: prepared, not applied.
+-- Status: applied per user confirmation; live schema not independently queried.
 -- Backup: database/backups/2026-12-16_200000/
 ALTER TABLE loyalty_levels ADD COLUMN gift_template_guid CHAR(36) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL;
 CREATE TABLE loyalty_reward_claims (
