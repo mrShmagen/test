@@ -239,7 +239,8 @@ CREATE TABLE `loyalty_levels` (
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP,
   `reward_description` varchar(500) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `gift_product_id` int(11) DEFAULT NULL,
-  `gift_quantity` decimal(10,3) NOT NULL DEFAULT '1.000'
+  `gift_quantity` decimal(10,3) NOT NULL DEFAULT '1.000',
+  `gift_template_guid` char(36) CHARACTER SET ascii COLLATE ascii_bin DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 -- --------------------------------------------------------
@@ -862,6 +863,21 @@ ALTER TABLE `products`
 ALTER TABLE `product_attributes`
   ADD CONSTRAINT `pa_attr_fk` FOREIGN KEY (`attribute_id`) REFERENCES `attributes` (`id`) ON DELETE CASCADE,
   ADD CONSTRAINT `pa_prod_fk` FOREIGN KEY (`product_id`) REFERENCES `products` (`id`) ON DELETE CASCADE;
+CREATE TABLE loyalty_reward_claims (
+  id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+  user_id INT NOT NULL,
+  level_id INT NOT NULL,
+  category_id INT NOT NULL,
+  threshold DECIMAL(12,3) NOT NULL,
+  promo_code VARCHAR(10) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+  status ENUM('issued','revoked','used','expired') NOT NULL DEFAULT 'issued',
+  issued_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  resolved_at DATETIME DEFAULT NULL,
+  PRIMARY KEY (id),
+  KEY ix_reward_user_level (user_id,level_id,status),
+  KEY ix_reward_code (promo_code,status)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
 COMMIT;
 
 /*!40101 SET CHARACTER_SET_CLIENT=@OLD_CHARACTER_SET_CLIENT */;
