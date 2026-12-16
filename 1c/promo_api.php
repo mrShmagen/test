@@ -436,6 +436,13 @@ try {
         $q=$pdo->prepare("SELECT template_guid FROM promo_codes WHERE code=? AND promo_type IN ('gift','gift_group')");
         $q->execute([$code]);$quantityTemplateGuid=$q->fetchColumn()?:null;
     }
+    $rewardExpectedOwner=null;
+    if ($extended && $action==='reserve' && $quantityTemplateGuid!==null) {
+        require_once __DIR__.'/loyalty_rewards_bridge.php';
+        // Reconcile before acquiring any exchange locks; the reward transaction
+        // acquires the site user lock and promo row itself.
+        $rewardExpectedOwner=rewardSyncCode($cfg,$pdo,$code);
+    }
     $pdo->beginTransaction();
     $quantityTemplate=$quantityTemplateGuid!==null?templateRow($pdo,$quantityTemplateGuid,true):null;
     if ($action==='create') {
@@ -557,6 +564,8 @@ try {
         }
     }
     if ($action==='reserve') {
+        if ($rewardExpectedOwner!==null && (int)$row['user_id']!==$rewardExpectedOwner)
+            templateAbort($pdo,409,'not_assigned','Назначение подарка изменилось. Проверьте личный кабинет.');
         if ($state==='disabled') { $pdo->rollBack(); fail(409,'disabled','Промокод отключен'); }
         if ($state==='used') { $pdo->rollBack(); fail(409,'used','Промокод уже использован'); }
         if ($state==='reserved' && $owner!==$token) { $pdo->rollBack(); fail(409,'reserved','Промокод уже зарезервирован другой кассой'); }
@@ -569,6 +578,11 @@ try {
             $pdo->rollBack();fail(409,'metadata_mismatch','Условия промокода не совпадают с сервером');
         }
         if ($state==='active') {
+            if ($extended && (int)$row['site_managed']===1) {
+                $today=(new DateTimeImmutable('today',new DateTimeZone('Europe/Simferopol')))->format('Y-m-d');
+                if ($today<$row['valid_from'] || $today>$row['valid_until'])
+                    templateAbort($pdo,409,'expired','Срок действия промокода истек или еще не наступил');
+            }
             // Compare exact terms; managed dates are taken from the server.
             // Legacy test codes without metadata remain compatible.
             $stored=promoStoredMetadata($row);
@@ -609,6 +623,14 @@ try {
         } else { $pdo->rollBack(); fail(409,'owner','Нет действующего резерва этого чека'); }
     }
     $pdo->commit();
+    // Complete/undo a pending return only after the actual cash operation
+    // commits. The operation must remain idempotent even if reconciliation fails.
+    if ($extended && in_array($action,['release','redeem'],true) && (int)$row['site_managed']===1 && in_array($row['promo_type'],['gift','gift_group'],true)) {
+        try {
+            require_once __DIR__.'/loyalty_rewards_bridge.php';
+            rewardSyncCode($cfg,$pdo,$code);
+        } catch (Throwable $e) { error_log('Reward post-checkout sync failed: '.get_class($e)); }
+    }
     if ($isExtended) reply(200,['ok'=>true,'status'=>$state,'metadata'=>promoResponseMetadata($row)]);
     success($state);
 } catch (Throwable $e) {

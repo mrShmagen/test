@@ -69,9 +69,15 @@ try {
             $row[]=json_encode($items,JSON_UNESCAPED_UNICODE|JSON_THROW_ON_ERROR);
         }
     }
+    require_once __DIR__.'/loyalty_rewards_bridge.php';
+    $affected=rewardReceiptUsers($pdo,$row[0]);
     $updates=[];foreach(array_slice($fields,1) as $f) $updates[]=$f.'=VALUES('.$f.')';
     $q=$pdo->prepare('INSERT INTO loyalty_receipts ('.implode(',',$fields).') VALUES ('.implode(',',array_fill(0,count($fields),'?')).') ON DUPLICATE KEY UPDATE '.implode(',',$updates));
     $q->execute($row);
+    // The upsert is idempotent. Return 500 if synchronization fails so the
+    // existing 1C receipt queue retries instead of silently losing a reward.
+    $affected=array_unique(array_merge($affected,rewardReceiptUsers($pdo,$row[0])));
+    foreach ($affected as $uid) rewardSyncUser($cfg,$pdo,$uid);
     receiptReply(200,['ok'=>true,'receipt_guid'=>$row[0]]);
 } catch(InvalidArgumentException $e) {
     receiptReply(400,['ok'=>false,'error'=>'invalid_field','field'=>$e->getMessage()]);
@@ -79,3 +85,4 @@ try {
     error_log('loyalty receipt import failed: '.get_class($e));
     receiptReply(500,['ok'=>false,'error'=>'server']);
 }
+
