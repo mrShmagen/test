@@ -606,7 +606,8 @@ ALTER TABLE `loyalty_promocodes`
 ALTER TABLE `loyalty_purchases`
   ADD PRIMARY KEY (`id`),
   ADD KEY `idx_loyalty_purchase_user_category` (`user_id`,`category_id`),
-  ADD KEY `idx_loyalty_purchase_created` (`created_at`);
+  ADD KEY `idx_loyalty_purchase_created` (`created_at`),
+  ADD UNIQUE KEY `uq_loyalty_purchase_reference` (`source`,`reference`,`category_id`);
 
 --
 -- Индексы таблицы `products`
