@@ -233,7 +233,8 @@ CREATE TABLE `promo_codes` (
   `template_version` bigint(20) UNSIGNED DEFAULT NULL,
   `reserved_gift_quantity` decimal(10,3) DEFAULT NULL,
   `allowed_group_guids` text CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
-  `excluded_group_guids` text CHARACTER SET utf8mb4 COLLATE utf8mb4_bin
+  `excluded_group_guids` text CHARACTER SET utf8mb4 COLLATE utf8mb4_bin,
+  `queue_at` datetime(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 -- --------------------------------------------------------
@@ -381,7 +382,8 @@ ALTER TABLE `promo_codes`
   ADD UNIQUE KEY `uq_reservation` (`reservation_id`),
   ADD KEY `ix_promo_user` (`user_id`),
   ADD KEY `ix_promo_site_group` (`site_managed`,`promo_type`,`product_group_guid`,`status`,`user_id`),
-  ADD KEY `ix_promo_template_stock` (`template_guid`,`template_version`,`status`,`user_id`);
+  ADD KEY `ix_promo_template_stock` (`template_guid`,`template_version`,`status`,`user_id`),
+  ADD KEY `ix_promo_fifo` (`template_guid`,`template_version`,`status`,`user_id`,`queue_at`,`id`);
 
 --
 -- Индексы таблицы `promo_group_policies`
