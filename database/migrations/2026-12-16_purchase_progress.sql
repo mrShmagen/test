@@ -1,5 +1,5 @@
 -- Target: u1677858_pivland_app (MySQL 5.7)
--- Status: prepared, not applied.
+-- Status: applied per user confirmation 2026-12-16; live schema not independently queried.
 -- Backup: database/backups/2026-12-16_180000/
 -- Preflight: must return no rows; do not delete duplicates automatically.
 SELECT source, reference, category_id, COUNT(*) AS duplicates
