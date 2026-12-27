@@ -61,7 +61,16 @@ try {
             if ($code==='') throw new InvalidArgumentException('items.code');
             $qty=$item['quantity']??null;
             if (!is_numeric($qty)||!is_finite((float)$qty)||abs((float)$qty)>1000000) throw new InvalidArgumentException('items.quantity');
-            if ((float)$qty>0) $items[]=['code'=>$code,'quantity'=>(float)$qty];
+            if ((float)$qty>0) {
+                $normalized=['code'=>$code,'quantity'=>(float)$qty];
+                if (array_key_exists('line_amount',$item)) {
+                    $amount=$item['line_amount'];
+                    if (!is_numeric($amount)||!is_finite((float)$amount)||(float)$amount<0||(float)$amount>9999999999999.99)
+                        throw new InvalidArgumentException('items.line_amount');
+                    $normalized['line_amount']=number_format((float)$amount,2,'.','');
+                }
+                $items[]=$normalized;
+            }
         }
         // Do not break existing receipt export before the separate SQL migration.
         if ($pdo->query("SHOW COLUMNS FROM loyalty_receipts LIKE 'lottery_items_json'")->fetch()) {
