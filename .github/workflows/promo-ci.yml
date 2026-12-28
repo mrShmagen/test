@@ -1,0 +1,36 @@
+name: Promo API MySQL 5.7
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  promo:
+    runs-on: ubuntu-latest
+    services:
+      mysql:
+        image: mysql:5.7
+        env:
+          MYSQL_ROOT_PASSWORD: promo_ci_root
+          MYSQL_DATABASE: promo_ci
+          MYSQL_USER: promo_ci
+          MYSQL_PASSWORD: promo_ci_test_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval=10s --health-timeout=5s --health-retries=12
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: pdo_mysql
+          coverage: none
+      - name: PHP syntax
+        run: |
+          php -l 1c/promo_api.php
+          php -l tests/promo_independent_exclusions_test.php
+      - name: Independent templates, versions and reservations
+        run: php tests/promo_independent_exclusions_test.php

@@ -7,7 +7,7 @@ ini_set('display_errors', '0');
 function reply(int $http, array $body): void {
     http_response_code($http);
     // Non-sensitive deployment marker: also visible on the normal GET method rejection.
-    $body['api_revision']='promo-templates-v8-discount-checkout';
+    $body['api_revision']='promo-templates-v9-independent-exclusions';
     echo json_encode($body, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
     exit;
 }
@@ -228,36 +228,6 @@ function templateState(PDO $p,array $r): array {
         'current_version'=>$current,'active_version'=>$active?:null,'revision'=>(int)$r['revision'],
         'current_metadata'=>$terms,'current_free'=>templateStock($p,$guid,$current),'active_free'=>templateStock($p,$guid,$active)];
 }
-// The current assortment exclusion list belongs to the group, not a coupon.
-// Keep immutable historical code metadata and batch hashes unchanged.
-function groupPolicy(PDO $p,string $guid,bool $lock=false): ?array {
-    $q=$p->prepare('SELECT excluded_product_guids FROM promo_group_policies WHERE product_group_guid=?'.($lock?' FOR UPDATE':''));
-    $q->execute([$guid]);
-    $row=$q->fetch(PDO::FETCH_ASSOC);
-    return $row?promoStoredExclusions($row):null;
-}
-function groupTermsExclusions(array $terms): array {
-    return isset($terms[9])?promoExclusions(json_decode($terms[9],true,512,JSON_THROW_ON_ERROR)):[];
-}
-function groupPublishPolicy(PDO $p,array $terms,?array $previous): void {
-    if ($terms[2]!=='gift_group') return;
-    $guid=$terms[7];$excluded=groupTermsExclusions($terms);
-    // Seed on first publication (including an exact retry of a pre-migration
-    // template). Never let an unchanged stale template overwrite a shared rule.
-    $q=$p->prepare('INSERT INTO promo_group_policies(product_group_guid,excluded_product_guids) VALUES (?,?) ON DUPLICATE KEY UPDATE product_group_guid=product_group_guid');
-    $q->execute([$guid,templateJSON($excluded)]);
-    $actual=groupPolicy($p,$guid,true);
-    $sameGroup=$previous!==null&&$previous[2]==='gift_group'&&$previous[7]===$guid;
-    if (!$sameGroup) {
-        if ($actual!==$excluded)
-            templateAbort($p,409,'group_policy_conflict','У группы уже есть общий список исключений. Укажите его в новом шаблоне; изменять список можно через существующий шаблон.');
-        return;
-    }
-    if (groupTermsExclusions($previous)!==$excluded && $actual!==$excluded) {
-        $q=$p->prepare('UPDATE promo_group_policies SET excluded_product_guids=? WHERE product_group_guid=?');
-        $q->execute([templateJSON($excluded),$guid]);
-    }
-}
 function templateHandle(PDO $p,string $action,array $d): void {
     $guid=templateGuid($d['template_guid']??null);
     if ($action==='template_status') {
@@ -283,9 +253,7 @@ function templateHandle(PDO $p,string $action,array $d): void {
         if ($current&&!$v) throw new RuntimeException('Template version missing');
         $same=$v&&hash_equals($v['metadata_hash'],$hash)&&$v['metadata_json']===$json;
         $sameConfig=$r['name']===$name&&(int)$r['is_active']===$enabled&&(int)$r['auto_replenish']===$auto&&(int)$r['min_stock']===$min&&(int)$r['target_stock']===$target;
-        $previous=$v?json_decode($v['metadata_json'],true,512,JSON_THROW_ON_ERROR):null;
         if ($current===$version&&$same&&$sameConfig) {
-            groupPublishPolicy($p,$terms,$previous);
             $state=templateState($p,$r);$p->commit();reply(200,['ok'=>true,'template'=>$state,'replayed'=>true]);
         }
         if ((int)$r['revision']!==$expected) templateAbort($p,409,'template_revision','Шаблон изменился. Получите актуальную версию');
@@ -294,7 +262,6 @@ function templateHandle(PDO $p,string $action,array $d): void {
             $q=$p->prepare('INSERT INTO promo_template_versions(template_guid,template_version,metadata_json,metadata_hash) VALUES (?,?,?,?)');
             $q->execute([$guid,$version,$json,$hash]);
         }
-        groupPublishPolicy($p,$terms,$previous);
         $q=$p->prepare('UPDATE promo_templates SET name=?,is_active=?,auto_replenish=?,min_stock=?,target_stock=?,current_version=?,revision=revision+1 WHERE template_guid=?');
         $q->execute([$name,$enabled,$auto,$min,$target,$version,$guid]);
         $state=templateState($p,templateRow($p,$guid,true));$p->commit();reply(200,['ok'=>true,'template'=>$state,'replayed'=>false]);
@@ -547,15 +514,14 @@ try {
                 templateAbort($pdo,409,'gift_quantity_changed','Количество подарка изменилось. Введите промокод повторно');
         }
     }
-    // Resolve current group policy under lock before a new reservation.
-    // Once reserved, a checkout may finish on the policy accepted at reserve.
+    // The code has the immutable exclusion snapshot of its own published version.
+    // Group membership is still resolved live by the cashier; no shared group rule.
     if ($isExtended && $row['promo_type']==='gift_group' && in_array($action,['status','reserve'],true)) {
-        $policy=groupPolicy($pdo,$row['product_group_guid'],$action==='reserve');
-        $effective=$policy??promoStoredExclusions($row);
+        $effective=promoStoredExclusions($row);
         $row['effective_excluded_product_guids']=$effective;
         if ($action==='reserve'&&$state==='active') {
             $selected=$d['metadata']['selected_product_guid']??null;
-            if ($policy!==null||$selected!==null) {
+            if (!empty($row['template_guid'])||$effective||$selected!==null) {
                 if (!is_string($selected)||!preg_match('/\A[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\z/i',$selected)||$selected==='00000000-0000-0000-0000-000000000000')
                     templateAbort($pdo,409,'group_selection_required','Обновите РМК и выберите подарок повторно');
                 if (in_array(strtolower($selected),$effective,true))
