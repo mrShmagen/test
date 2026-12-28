@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__.'/loyalty_registration_code.php';
 // Test stage: cashier confirms the candidate exists in its local 1C database.
 // Tokens share the existing link-code table and hash namespace to prevent collisions.
 // An all-node RIB readiness protocol is still required before production rollout.
@@ -27,6 +28,8 @@ try {
         newCardReply(400,['ok'=>false,'error'=>'request']);
     if ($d['action']==='issue') {
         $guid=$d['card_guid']??null;$barcode=$d['barcode']??null;
+        $shop=cashierRegistrationShop($d['shop_guid']??null);
+        if (!$shop) newCardReply(400,['ok'=>false,'error'=>'shop_required']);
         if (!is_string($guid)||!preg_match('/\A[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\z/i',$guid)||
             !is_string($barcode)||!preg_match('/\A78236527777[0-9]{5}\z/',$barcode))
             newCardReply(400,['ok'=>false,'error'=>'request']);
@@ -47,6 +50,8 @@ try {
     }
     if ((int)$pdo->query("SELECT GET_LOCK('pivland_new_card_issue',5)")->fetchColumn()!==1)
         newCardReply(503,['ok'=>false,'error'=>'busy']);
+    // Free expired short codes before locking a candidate. The audit log is separate.
+    $pdo->exec('DELETE FROM loyalty_link_codes WHERE expires_at<=NOW()');
     $pdo->beginTransaction();
     $c=$pdo->query($sql.' FOR UPDATE')->fetch(PDO::FETCH_ASSOC);
     if (!$c||strtolower($c['card_guid'])!==strtolower($guid)||$c['barcode']!==$barcode) {
@@ -60,13 +65,12 @@ try {
     }
     $q=$pdo->prepare('DELETE FROM loyalty_link_codes WHERE card_id=? AND (consumed_at IS NOT NULL OR expires_at<=NOW())');
     $q->execute([$id]);
-    $q=$pdo->prepare('INSERT INTO loyalty_link_codes(card_id,code_hash,owner_guid,expires_at) VALUES (?,?,?,DATE_ADD(NOW(),INTERVAL 15 MINUTE))');
+    $q=$pdo->prepare('INSERT INTO loyalty_link_codes(card_id,code_hash,owner_guid,shop_guid,expires_at) VALUES (?,?,?,?,DATE_ADD(NOW(),INTERVAL 15 MINUTE))');
     $inserted=false;
     for ($i=0;$i<12;$i++) {
-        $code=str_pad((string)random_int(0,999999),6,'0',STR_PAD_LEFT);
-        $hash=hash_hmac('sha256','link-v2:'.$code,$pepper,true);
+        [$code,$hash]=cashierRegistrationCode($pepper);
         // Zero owner GUID marks a new-card token; old card linking rejects it.
-        try {$q->execute([$id,$hash,'00000000-0000-0000-0000-000000000000']);$inserted=true;break;}
+        try {$q->execute([$id,$hash,'00000000-0000-0000-0000-000000000000',$shop]);$inserted=true;break;}
         catch(PDOException $e){if ((int)($e->errorInfo[1]??0)!==1062) throw $e;}
     }
     if (!$inserted) {$pdo->rollBack();newCardReply(503,['ok'=>false,'error'=>'try_again']);}

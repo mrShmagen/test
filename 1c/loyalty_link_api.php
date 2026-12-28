@@ -1,5 +1,6 @@
 <?php
 declare(strict_types=1);
+require_once __DIR__.'/loyalty_registration_code.php';
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 ini_set('display_errors','0');
@@ -29,6 +30,7 @@ try {
     $pdo=new PDO('mysql:host='.$cfg['host'].';dbname='.$cfg['database'].';charset=utf8mb4',$cfg['username'],$cfg['password'],[
         PDO::ATTR_ERRMODE=>PDO::ERRMODE_EXCEPTION,PDO::ATTR_EMULATE_PREPARES=>false]);
     $pdo->exec("SET time_zone = '+00:00'");
+    if ($d['action']==='issue') $pdo->exec('DELETE FROM loyalty_link_codes WHERE expires_at<=NOW()');
     $pdo->beginTransaction();
     $q=$pdo->prepare('SELECT id,owner_guid,user_id,is_active,barcode,phone FROM loyalty_cards_1c WHERE card_guid=? FOR UPDATE');
     $q->execute([strtolower($guid)]);
@@ -46,6 +48,8 @@ try {
     if ($card['user_id']!==null) {
         $pdo->rollBack();reply(409,['ok'=>false,'error'=>'already_linked']);
     }
+    $shop=cashierRegistrationShop($d['shop_guid']??null);
+    if (!$shop) {$pdo->rollBack();reply(400,['ok'=>false,'error'=>'shop_required']);}
     $id=(int)$card['id'];
     $q=$pdo->prepare('SELECT COUNT(*) FROM loyalty_link_log WHERE card_id=? AND event_type=\'issued\' AND created_at>=DATE_SUB(NOW(),INTERVAL 15 MINUTE)');
     $q->execute([$id]);
@@ -56,13 +60,11 @@ try {
     // must never update a different card's row.
     $q=$pdo->prepare('DELETE FROM loyalty_link_codes WHERE card_id=?');
     $q->execute([$id]);
-    $q=$pdo->prepare('INSERT INTO loyalty_link_codes(card_id,code_hash,owner_guid,expires_at) VALUES (?,?,?,DATE_ADD(NOW(),INTERVAL 15 MINUTE))');
+    $q=$pdo->prepare('INSERT INTO loyalty_link_codes(card_id,code_hash,owner_guid,shop_guid,expires_at) VALUES (?,?,?,?,DATE_ADD(NOW(),INTERVAL 15 MINUTE))');
     $inserted=false;
     for ($i=0;$i<12;$i++) {
-        $code=str_pad((string)random_int(0,999999),6,'0',STR_PAD_LEFT);
-        // Globally unique code lookup, domain-separated from legacy hashes.
-        $hash=hash_hmac('sha256','link-v2:'.$code,$pepper,true);
-        try {$q->execute([$id,$hash,$card['owner_guid']]);$inserted=true;break;}
+        [$code,$hash]=cashierRegistrationCode($pepper);
+        try {$q->execute([$id,$hash,$card['owner_guid'],$shop]);$inserted=true;break;}
         catch(PDOException $e){if ((int)($e->errorInfo[1]??0)!==1062) throw $e;}
     }
     if (!$inserted) {$pdo->rollBack();reply(503,['ok'=>false,'error'=>'try_again']);}
