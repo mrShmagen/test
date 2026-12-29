@@ -32,5 +32,11 @@ jobs:
         run: |
           php -l 1c/promo_api.php
           php -l tests/promo_independent_exclusions_test.php
+          php -l 1c/loyalty_link_api.php
+          php -l 1c/loyalty_registration_code.php
+          php -l tests/loyalty_link_api_test.php
       - name: Independent templates, versions and reservations
         run: php tests/promo_independent_exclusions_test.php
+
+      - name: Existing card registration without a phone
+        run: php tests/loyalty_link_api_test.php

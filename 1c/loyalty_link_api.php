@@ -32,10 +32,11 @@ try {
     $pdo->exec("SET time_zone = '+00:00'");
     if ($d['action']==='issue') $pdo->exec('DELETE FROM loyalty_link_codes WHERE expires_at<=NOW()');
     $pdo->beginTransaction();
-    $q=$pdo->prepare('SELECT id,owner_guid,user_id,is_active,barcode,phone FROM loyalty_cards_1c WHERE card_guid=? FOR UPDATE');
+    $q=$pdo->prepare('SELECT id,owner_guid,user_id,is_active,barcode FROM loyalty_cards_1c WHERE card_guid=? FOR UPDATE');
     $q->execute([strtolower($guid)]);
     $card=$q->fetch(PDO::FETCH_ASSOC);
-    if (!$card||(int)$card['is_active']!==1||empty($card['owner_guid'])||empty($card['barcode'])||empty($card['phone'])) {
+    // The account phone is collected on the website; a legacy card need not have one.
+    if (!$card||(int)$card['is_active']!==1||empty($card['owner_guid'])||empty($card['barcode'])) {
         $pdo->rollBack();reply(409,['ok'=>false,'error'=>'card_unavailable']);
     }
     if (strtolower($card['owner_guid'])!==strtolower($owner)) {
